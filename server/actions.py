@@ -76,6 +76,7 @@ def run_action(
         "nma_connect": action_test_connection,
         "nma_repositories": action_nma_repositories,
         "nma_workbenches": action_nma_workbenches,
+        "nma_list_excel": action_nma_list_excel,
         "nma_upload_excel": action_nma_upload_excel,
         "nma_automation": action_nma_automation,
         "nma_jobs": action_nma_jobs,
@@ -1130,42 +1131,261 @@ def action_nma_workbenches(client: FMEClient, params: dict[str, Any], files: Upl
     }
 
 
-def action_nma_upload_excel(client: FMEClient, params: dict[str, Any], files: UploadedFiles) -> dict[str, Any]:
-    upload = files.get("excel")
-    if not upload:
-        raise FMEError("Choose one Excel file.")
-    filename, content = upload
-    suffix = Path(filename).suffix.lower()
-    mime = _EXCEL_TYPES.get(suffix)
-    if not mime:
-        raise FMEError("Upload one Excel file (.xlsx, .xlsm, or .xls).")
-    if not content:
-        raise FMEError("The Excel file is empty.")
-    resource = str(params.get("resource") or NMA_RESOURCE).strip()
-    folder = str(params.get("path") or "").strip()
-    query: dict[str, str] = {"overwrite": "true"}
-    if folder:
-        query["path"] = folder
-    response = client.request(
-        "POST",
-        f"/resources/connections/{client.encoded(resource)}/upload",
-        expected=(200, 201, 202, 204),
-        action="Upload Excel resource",
-        params=query,
-        files={"files": (filename, content, mime)},
-        timeout=180,
+def _resource_folder(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/").strip("/")
+    if any(part in {".", ".."} for part in text.split("/") if part):
+        raise FMEError("The folder path is not valid.")
+    return text
+
+
+def _resource_api_path(folder: str) -> str:
+    return f"/{folder}" if folder else "/"
+
+
+def _excel_suffix(name: str) -> str:
+    return Path(name).suffix.lower()
+
+
+def _is_excel_name(name: str) -> bool:
+    return _excel_suffix(name) in _EXCEL_TYPES
+
+
+def _copy_excel_name(filename: str) -> str:
+    path = Path(filename)
+    return f"{path.stem}_copy{path.suffix}"
+
+
+def _safe_resource_file(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    if not text or text.endswith("/"):
+        raise FMEError("Choose one Excel file from the list.")
+    parts = [part for part in text.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        raise FMEError("Choose one Excel file from the list.")
+    name = parts[-1]
+    if not _is_excel_name(name):
+        raise FMEError("Choose one Excel file (.xlsx, .xlsm, or .xls).")
+    return "/".join(parts)
+
+
+def _resource_entries(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if not isinstance(payload, dict):
+        return []
+    for key in ("contents", "items", "children", "files"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _entry_kind(item: dict[str, Any]) -> str:
+    raw = str(item.get("type") or item.get("itemType") or "").strip().lower()
+    if raw in {"directory", "dir", "folder"}:
+        return "directory"
+    if raw in {"file", "regular"}:
+        return "file"
+    name = str(item.get("name") or "")
+    return "file" if Path(name).suffix else "directory"
+
+
+def _entry_path(item: dict[str, Any], folder: str) -> str:
+    raw = str(item.get("path") or "").strip().replace("\\", "/")
+    name = str(item.get("name") or "").strip()
+    if raw:
+        return raw.lstrip("/")
+    if folder and name:
+        return f"{folder}/{name}"
+    return name
+
+
+def _list_resource_folder(client: FMEClient, resource: str, folder: str) -> tuple[str, list[dict[str, Any]]]:
+    encoded = client.encoded(resource)
+    candidates = [_resource_api_path(folder)]
+    if not folder:
+        candidates.extend(["", resource, f"/{resource}"])
+    seen: set[str] = set()
+    last_error: Optional[FMEError] = None
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            response = client.request(
+                "GET",
+                f"/resources/connections/{encoded}/info",
+                expected=(200,),
+                action="List resource files",
+                params={"path": candidate},
+            )
+        except FMEError as exc:
+            last_error = exc
+            if exc.http_status not in {400, 404}:
+                raise
+            continue
+        payload = client.json(response, "List resource files")
+        if not isinstance(payload, (dict, list)):
+            continue
+        entries = _resource_entries(payload)
+        used = folder or candidate.strip("/")
+        if used == resource and not folder:
+            used = ""
+        return used, entries
+    if last_error is not None:
+        raise FMEError(
+            last_error.message,
+            http_status=last_error.http_status,
+            hint=(
+                f"Confirm the resource '{resource}' exists and this account can list it. "
+                "The Flow page is /fmeserver/resources/browse?path=SAPNMA_xlsDir&name=SAPNMA_xlsDir."
+            ),
+        )
+    raise FMEError(f"Could not list files in resource '{resource}'.")
+
+
+def _excel_rows(entries: list[dict[str, Any]], folder: str) -> list[dict[str, Any]]:
+    rows = []
+    for item in entries:
+        name = str(item.get("name") or "").strip()
+        if not name or _entry_kind(item) != "file" or not _is_excel_name(name):
+            continue
+        rows.append(
+            {
+                "name": name,
+                "path": _entry_path(item, folder),
+                "size": item.get("size") if item.get("size") is not None else "",
+                "modified": str(item.get("date") or item.get("lastModified") or ""),
+            }
+        )
+    rows.sort(key=lambda row: str(row["name"]).lower())
+    return rows
+
+
+def _download_resource_file(client: FMEClient, resource: str, file_path: str) -> bytes:
+    encoded = client.encoded(resource)
+    api_path = file_path if file_path.startswith("/") else f"/{file_path}"
+    attempts = (
+        ("GET", {"path": api_path, "disposition": "attachment"}, None),
+        ("GET", {"path": file_path, "disposition": "attachment"}, None),
+        ("POST", None, {"path": api_path, "disposition": "attachment"}),
     )
-    where = f"{resource}/{folder}" if folder else resource
+    last_error: Optional[FMEError] = None
+    for method, params, body in attempts:
+        try:
+            response = client.request(
+                method,
+                f"/resources/connections/{encoded}/download",
+                expected=(200,),
+                action="Download Excel resource",
+                params=params,
+                json=body,
+                headers={"Accept": "application/octet-stream"},
+                timeout=180,
+            )
+        except FMEError as exc:
+            last_error = exc
+            if exc.http_status not in {400, 404, 405}:
+                raise
+            continue
+        content = response.content or b""
+        content_type = response.headers.get("Content-Type", "")
+        if "application/json" in content_type and content[:1] in (b"{", b"["):
+            last_error = FMEError("FME Flow returned file details instead of the Excel file.")
+            continue
+        if content:
+            return content
+        last_error = FMEError("The Excel file download was empty.")
+    if last_error is not None:
+        raise last_error
+    raise FMEError(f"Could not download '{file_path}' from '{resource}'.")
+
+
+def action_nma_list_excel(client: FMEClient, params: dict[str, Any], files: UploadedFiles) -> dict[str, Any]:
+    resource = str(params.get("resource") or NMA_RESOURCE).strip() or NMA_RESOURCE
+    folder = _resource_folder(params.get("path"))
+    used_folder, entries = _list_resource_folder(client, resource, folder)
+    rows = _excel_rows(entries, used_folder)
+    where = f"{resource}/{used_folder}" if used_folder else resource
+    if rows:
+        summary = f"{len(rows)} Excel file(s) in '{where}'."
+        ok = True
+    else:
+        summary = f"No Excel files found in '{where}'."
+        ok = False
+    return {
+        "ok": ok,
+        "summary": summary,
+        "data": {"resource": resource, "path": used_folder or "/", "files": rows},
+    }
+
+
+def action_nma_upload_excel(client: FMEClient, params: dict[str, Any], files: UploadedFiles) -> dict[str, Any]:
+    resource = str(params.get("resource") or NMA_RESOURCE).strip() or NMA_RESOURCE
+    folder = _resource_folder(params.get("path"))
+    selected = _safe_resource_file(params.get("file"))
+    used_folder, entries = _list_resource_folder(client, resource, folder)
+    available = {_entry_path(item, used_folder): item for item in entries if _entry_kind(item) == "file"}
+    by_name = {str(item.get("name") or ""): item for item in entries if _entry_kind(item) == "file"}
+    source = available.get(selected) or available.get(selected.split("/")[-1]) or by_name.get(selected.split("/")[-1])
+    if source is None:
+        raise FMEError(f"'{selected}' is not in '{resource}'. Refresh the Excel list and choose a file.")
+    source_name = str(source.get("name") or selected.split("/")[-1])
+    source_path = _entry_path(source, used_folder)
+    copy_name = _copy_excel_name(source_name)
+    parent = str(Path(source_path).parent).replace("\\", "/")
+    if parent in {".", ""}:
+        dest_folder = used_folder
+    else:
+        dest_folder = parent.strip("/")
+    content = _download_resource_file(client, resource, source_path)
+    mime = _EXCEL_TYPES[_excel_suffix(copy_name)]
+    upload_paths = [_resource_api_path(dest_folder)]
+    if dest_folder:
+        upload_paths.append(f"{dest_folder}/{copy_name}")
+    else:
+        upload_paths.extend(["", resource, f"/{copy_name}", copy_name])
+    response = None
+    last_upload_error: Optional[FMEError] = None
+    for upload_path in upload_paths:
+        try:
+            response = client.request(
+                "POST",
+                f"/resources/connections/{client.encoded(resource)}/upload",
+                expected=(200, 201, 202, 204, 207),
+                action="Copy Excel resource",
+                params={"overwrite": "true", "path": upload_path},
+                files={"files": (copy_name, content, mime)},
+                timeout=180,
+            )
+            last_upload_error = None
+            break
+        except FMEError as exc:
+            last_upload_error = exc
+            if exc.http_status not in {400, 404}:
+                raise
+    if response is None:
+        raise last_upload_error or FMEError(f"Could not copy '{source_name}' in '{resource}'.")
+    _, refreshed = _list_resource_folder(client, resource, dest_folder)
+    copied = any(str(item.get("name") or "") == copy_name for item in refreshed)
+    where = f"{resource}/{dest_folder}" if dest_folder else resource
+    if not copied:
+        raise FMEError(
+            f"Copied '{source_name}', but '{copy_name}' was not found in '{where}'.",
+            http_status=response.status_code,
+        )
     return {
         "ok": True,
-        "summary": f"Uploaded '{filename}' to resource '{where}'.",
+        "summary": f"Copied '{source_name}' to '{copy_name}' in '{where}'.",
         "hint": "Automation NMA_24 is expected to run about 5 minutes after a new Excel file arrives.",
         "data": {
-            "file": filename,
+            "source": source_name,
+            "copy": copy_name,
             "resource": resource,
-            "path": folder or "/",
+            "path": dest_folder or "/",
             "http_status": response.status_code,
             "bytes": len(content),
+            "files": _excel_rows(refreshed, dest_folder),
         },
     }
 

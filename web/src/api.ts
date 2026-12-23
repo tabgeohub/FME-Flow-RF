@@ -1,6 +1,6 @@
 import type { ActionResult, Credentials } from "./types";
 
-const FILE_FIELDS = new Set(["workspace", "main_workspace", "receiver_workspace", "excel"]);
+const FILE_FIELDS = new Set(["workspace", "main_workspace", "receiver_workspace"]);
 
 export async function runAction(
   actionId: string,

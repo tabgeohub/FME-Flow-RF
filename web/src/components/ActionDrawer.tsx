@@ -2,6 +2,7 @@ import { Clock3, FileCode2, Loader2, Play, X } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { FILE_FIELDS, runAction } from "../api";
 import type { ActionDef, ActionResult, Credentials, FieldDef } from "../types";
+import ExcelCopyPanel from "./ExcelCopyPanel";
 import ResultView from "./ResultView";
 
 type Props = {
@@ -18,11 +19,16 @@ export default function ActionDrawer({ action, credentials, onClose }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<ActionResult | null>(null);
+  const [excelFile, setExcelFile] = useState("");
+  const [excelRefresh, setExcelRefresh] = useState(0);
+  const excelAction = action.id === "nma_upload_excel";
 
   useEffect(() => {
     setValues(buildInitial(action.fields));
     setResult(null);
     setError("");
+    setExcelFile("");
+    setExcelRefresh((current) => current + 1);
   }, [action]);
 
   function setValue(name: string, value: FormValue) {
@@ -59,7 +65,12 @@ export default function ActionDrawer({ action, credentials, onClose }: Props) {
       if (missing.length) {
         throw new Error(`Fill in: ${missing.map((field) => field.label).join(", ")}`);
       }
+      if (excelAction) {
+        if (!excelFile) throw new Error("Choose one Excel file from the list.");
+        params.file = excelFile;
+      }
       const next = await runAction(action.id, credentials, params, files);
+      if (excelAction && next.ok) setExcelRefresh((current) => current + 1);
       setResult(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "The action failed.");
@@ -123,6 +134,18 @@ export default function ActionDrawer({ action, credentials, onClose }: Props) {
               ))
             )}
 
+            {excelAction ? (
+              <ExcelCopyPanel
+                credentials={credentials}
+                resource={String(values.resource ?? "SAPNMA_xlsDir")}
+                folder={String(values.path ?? "")}
+                selected={excelFile}
+                onSelect={setExcelFile}
+                refreshKey={excelRefresh}
+                onRefresh={() => setExcelRefresh((current) => current + 1)}
+              />
+            ) : null}
+
             {error ? (
               <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
                 {error}
@@ -147,7 +170,7 @@ export default function ActionDrawer({ action, credentials, onClose }: Props) {
               }`}
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-              {busy ? "Running…" : "Run action"}
+              {busy ? "Running…" : excelAction ? "Copy selected Excel" : "Run action"}
             </button>
           </footer>
         </form>

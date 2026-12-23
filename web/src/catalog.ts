@@ -805,22 +805,14 @@ export const NMA_ACTIONS: ActionDef[] = [
   {
     id: "nma_upload_excel",
     file: "nma/upload-excel",
-    title: "Upload Excel",
-    description: "Upload one Excel file to the SAPNMA_xlsDir resource.",
+    title: "Copy Excel",
+    description: "Choose an Excel file in SAPNMA_xlsDir and copy it with _copy in the name.",
     details:
-      "Sends a single .xlsx, .xlsm, or .xls file to the FME resource SAPNMA_xlsDir. Automation NMA_24 is expected to run about 5 minutes later.",
+      "Lists the Excel files already in the FME resource SAPNMA_xlsDir. Choose one file, then copy it in the same folder. The copy keeps the same contents and adds _copy before the extension. Automation NMA_24 is expected to run about 5 minutes later.",
     category: "resources",
     kind: "add",
     duration: "medium",
     fields: [
-      {
-        name: "excel",
-        label: "Excel file",
-        type: "file",
-        required: true,
-        accept: ".xlsx,.xlsm,.xls",
-        help: "One file per request.",
-      },
       {
         name: "resource",
         label: "Resource connection",
@@ -862,7 +854,7 @@ export const NMA_ACTIONS: ActionDef[] = [
     title: "Check jobs and logs",
     description: "Read jobs from automation NMA_24 and check each workbench log for failures.",
     details:
-      "Waits for jobs in NMA_SVM, then loads each workbench log. Success, failure, and error lines are shown. The automation usually starts about 5 minutes after the Excel upload.",
+      "Waits for jobs in NMA_SVM, then loads each workbench log. Success, failure, and error lines are shown. The automation usually starts about 5 minutes after the Excel copy.",
     category: "automations",
     kind: "verify",
     duration: "long",

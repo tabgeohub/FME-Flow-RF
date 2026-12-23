@@ -136,7 +136,7 @@ export default function App() {
             </div>
             <h1 className="mt-4 text-lg font-semibold text-white">FME Flow Console</h1>
             <p className="mt-1 text-xs leading-5 text-slate-400">
-              NMA checks for repositories, workbenches, the Excel upload, and automation logs.
+              NMA checks for repositories, workbenches, the Excel copy, and automation logs.
             </p>
           </div>
 
@@ -201,7 +201,7 @@ export default function App() {
                   Check NMA on FME Flow
                 </h2>
                 <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600">
-                  Confirm NMA_SVM and its workbenches, upload one Excel file to SAPNMA_xlsDir, then read
+                  Confirm NMA_SVM and its workbenches, copy one Excel file in SAPNMA_xlsDir, then read
                   automation NMA_24 and the workbench logs. Passwords stay in this browser session.
                 </p>
               </div>

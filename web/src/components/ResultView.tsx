@@ -56,7 +56,7 @@ function statusTone(job: JobOutcome): "good" | "bad" | "wait" {
 
 function asRows(data: unknown): Array<Record<string, unknown>> | null {
   if (!isRecord(data)) return null;
-  for (const key of ["connections", "paths", "parameters", "repositories", "workbenches", "matches"]) {
+  for (const key of ["connections", "paths", "parameters", "repositories", "workbenches", "matches", "files"]) {
     const value = data[key];
     if (Array.isArray(value) && value.every(isRecord)) return value;
   }
