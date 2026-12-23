@@ -1376,6 +1376,23 @@ def _resource_json(
     return payload
 
 
+def _folder_path_forms(folder: str) -> list[str]:
+    forms = []
+    for candidate in (_folder_api_path(folder), folder, "" if not folder else folder):
+        if candidate not in forms:
+            forms.append(candidate)
+    return forms
+
+
+def _looks_like_excel(content: bytes, filename: str) -> bool:
+    suffix = _excel_suffix(filename)
+    if suffix in {".xlsx", ".xlsm"}:
+        return content.startswith(b"PK")
+    if suffix == ".xls":
+        return content.startswith(b"\xd0\xcf\x11\xe0")
+    return bool(content)
+
+
 def _copy_excel_on_server(
     client: FMEClient,
     resource: str,
@@ -1385,73 +1402,130 @@ def _copy_excel_on_server(
 ) -> None:
     encoded = client.encoded(resource)
     base = f"/resources/connections/{encoded}"
-    temp_name = "_nma_copy_" + uuid.uuid4().hex[:10]
-    temp_path = f"/{temp_name}"
-    source_dir = _folder_api_path(source_folder)
-    try:
-        _resource_json(
-            client,
-            "POST",
-            f"{base}/directory",
-            "Create temporary copy folder",
-            (200, 201, 204),
-            json={"directoryName": temp_name, "path": "/"},
-        )
-        _resource_json(
-            client,
-            "POST",
-            f"{base}/copy",
-            "Copy Excel resource",
-            (200, 204, 207),
-            json={
-                "path": source_dir,
-                "items": [source_name],
-                "destinationPath": temp_path,
-            },
-        )
-        _resource_json(
-            client,
-            "POST",
-            f"{base}/rename",
-            "Rename Excel copy",
-            (200, 204),
-            json={"path": temp_path, "currentName": source_name, "newName": copy_name},
-        )
-        existing = client.request(
-            "GET",
-            f"{base}/info",
-            action="Check Excel copy",
-            params={"path": f"{source_dir.rstrip('/')}/{copy_name}" if source_dir != "/" else f"/{copy_name}"},
-        )
-        if existing.status_code == 200:
-            client.request(
-                "DELETE",
-                f"{base}/item",
-                action="Replace existing Excel copy",
-                params={"path": f"{source_dir.rstrip('/')}/{copy_name}" if source_dir != "/" else f"/{copy_name}"},
-            )
-        _resource_json(
-            client,
-            "POST",
-            f"{base}/move",
-            "Place Excel copy",
-            (200, 204, 207),
-            json={
-                "path": temp_path,
-                "items": [copy_name],
-                "destinationPath": source_dir,
-            },
-        )
-    finally:
+    temp_name = "nmacopy" + uuid.uuid4().hex[:10]
+    last_error: Optional[FMEError] = None
+    for source_dir in _folder_path_forms(source_folder):
+        temp_path = f"{source_dir.rstrip('/')}/{temp_name}" if source_dir not in {"", "/"} else f"/{temp_name}"
         try:
-            client.request(
-                "DELETE",
-                f"{base}/item",
-                action="Remove temporary copy folder",
-                params={"path": temp_path},
+            _resource_json(
+                client,
+                "POST",
+                f"{base}/directory",
+                "Create temporary copy folder",
+                (200, 201, 204, 409),
+                json={"directoryName": temp_name, "path": source_dir or "/"},
             )
-        except FMEError:
-            pass
+            _resource_json(
+                client,
+                "POST",
+                f"{base}/copy",
+                "Copy Excel resource",
+                (200, 204, 207),
+                json={
+                    "path": source_dir or "/",
+                    "items": [source_name],
+                    "destinationPath": temp_path,
+                },
+            )
+            _resource_json(
+                client,
+                "POST",
+                f"{base}/rename",
+                "Rename Excel copy",
+                (200, 204),
+                json={"path": temp_path, "currentName": source_name, "newName": copy_name},
+            )
+            copy_path = (
+                f"{source_dir.rstrip('/')}/{copy_name}"
+                if source_dir not in {"", "/"}
+                else f"/{copy_name}"
+            )
+            existing = client.request(
+                "GET",
+                f"{base}/info",
+                action="Check Excel copy",
+                params={"path": copy_path},
+            )
+            if existing.status_code == 200:
+                client.request(
+                    "DELETE",
+                    f"{base}/item",
+                    action="Replace existing Excel copy",
+                    params={"path": copy_path},
+                )
+            _resource_json(
+                client,
+                "POST",
+                f"{base}/move",
+                "Place Excel copy",
+                (200, 204, 207),
+                json={
+                    "path": temp_path,
+                    "items": [copy_name],
+                    "destinationPath": source_dir or "/",
+                },
+            )
+            return
+        except FMEError as exc:
+            last_error = exc
+        finally:
+            try:
+                client.request(
+                    "DELETE",
+                    f"{base}/item",
+                    action="Remove temporary copy folder",
+                    params={"path": temp_path},
+                )
+            except FMEError:
+                pass
+    raise last_error or FMEError(f"Could not copy '{source_name}' in '{resource}'.")
+
+
+def _upload_excel_copy(
+    client: FMEClient,
+    resource: str,
+    dest_folder: str,
+    copy_name: str,
+    content: bytes,
+) -> int:
+    mime = _EXCEL_TYPES[_excel_suffix(copy_name)]
+    upload_paths: list[str] = []
+    if dest_folder:
+        candidates = (
+            f"/{dest_folder}/{copy_name}",
+            f"{dest_folder}/{copy_name}",
+            f"/{dest_folder}",
+            dest_folder,
+        )
+    else:
+        candidates = (f"/{copy_name}", copy_name, "/", "")
+    for candidate in candidates:
+        if candidate not in upload_paths:
+            upload_paths.append(candidate)
+
+    last_error: Optional[FMEError] = None
+    for upload_path in upload_paths:
+        response = client.request(
+            "POST",
+            f"/resources/connections/{client.encoded(resource)}/upload",
+            action="Write Excel copy",
+            params={"overwrite": "true", "path": upload_path},
+            files=[("files", (copy_name, content, mime))],
+            timeout=180,
+        )
+        if response.status_code in {200, 201, 202, 204, 207}:
+            return response.status_code
+        detail = _response_detail(response)
+        last_error = FMEError(
+            f"Could not write '{copy_name}' to '{resource}': HTTP {response.status_code}"
+            + (f" ({detail})" if detail else ""),
+            http_status=response.status_code,
+            hint="FME Flow rejected this upload path. The console tries the folder and the file path.",
+        )
+        if response.status_code in {400, 404, 405, 409, 415, 422, 500}:
+            continue
+        raise last_error
+    raise last_error or FMEError(f"Could not write '{copy_name}' to '{resource}'.")
 
 
 def action_nma_list_excel(client: FMEClient, params: dict[str, Any], files: UploadedFiles) -> dict[str, Any]:
@@ -1520,36 +1594,22 @@ def action_nma_upload_excel(client: FMEClient, params: dict[str, Any], files: Up
                 )
                 + "The _copy name is created after the selected file is read. It does not need to exist beforehand.",
             ) from download_error
-        mime = _EXCEL_TYPES[_excel_suffix(copy_name)]
-        upload_paths = [_resource_api_path(dest_folder), dest_folder or ""]
-        if dest_folder:
-            upload_paths.append(f"/{dest_folder}/{copy_name}")
-        else:
-            upload_paths.extend([f"/{copy_name}", copy_name])
-        response = None
-        last_upload_error: Optional[FMEError] = None
-        for upload_path in upload_paths:
-            if upload_path in {None}:
-                continue
-            try:
-                response = client.request(
-                    "POST",
-                    f"/resources/connections/{client.encoded(resource)}/upload",
-                    expected=(200, 201, 202, 204, 207),
-                    action="Copy Excel resource",
-                    params={"overwrite": "true", "path": upload_path},
-                    files={"files": (copy_name, content, mime)},
-                    timeout=180,
-                )
-                last_upload_error = None
-                break
-            except FMEError as exc:
-                last_upload_error = exc
-                if exc.http_status not in {400, 404, 409}:
-                    raise
-        if response is None:
-            raise last_upload_error or FMEError(f"Could not copy '{source_name}' in '{resource}'.")
-        http_status = response.status_code
+        if not _looks_like_excel(content, source_name):
+            raise FMEError(
+                f"FME Flow did not return the Excel file '{source_name}'.",
+                hint=(server_error.message if server_error else "The download response was not an Excel workbook."),
+            )
+        try:
+            http_status = _upload_excel_copy(client, resource, dest_folder, copy_name, content)
+        except FMEError as upload_error:
+            raise FMEError(
+                upload_error.message,
+                http_status=upload_error.http_status,
+                hint=(
+                    ((server_error.message + " ") if server_error else "")
+                    + (upload_error.hint or "")
+                ).strip(),
+            ) from upload_error
 
     _, refreshed = _list_resource_folder(client, resource, dest_folder)
     copied = any(str(item.get("name") or "") == copy_name for item in refreshed)
